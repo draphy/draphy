@@ -1,0 +1,74 @@
+name: Update sponsors
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+# Default to read-only; only the update job asks for contents: write.
+permissions:
+  contents: read
+
+concurrency:
+  group: update-sponsors
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test sponsor automation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+  update:
+    name: Update sponsor sections
+    needs: test
+    # Scheduled runs only execute on the default branch, and their event
+    # payload may not include the repository object, so allow them explicitly.
+    # Manual runs must come from the default branch. This also keeps the PAT
+    # out of runs started from feature branches or tags.
+    if: github.event_name == 'schedule' || (github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # required to push the regenerated sections
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # SPONSORS_TOKEN is a classic PAT owned by the sponsored personal
+      # account. It needs only the read:user scope.
+      - name: Update sponsor sections
+        env:
+          SPONSORS_TOKEN: ${{ secrets.SPONSORS_TOKEN }}
+        run: python scripts/update_sponsors.py
+
+      - name: Commit changes
+        run: |
+          git add -- README.md SPONSORS.md
+          git diff --cached --check
+          if git diff --cached --quiet; then
+            echo "No sponsor changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update sponsors"
+          git push

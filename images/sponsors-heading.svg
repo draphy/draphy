@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="64" viewBox="0 0 400 64" role="img" aria-label="House of Draphy">
+  <defs>
+    <linearGradient id="heading-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#579b30"/>
+      <stop offset="0.38" stop-color="#478728"/>
+      <stop offset="1" stop-color="#478728"/>
+    </linearGradient>
+    <linearGradient id="rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#478728" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#478728"/>
+      <stop offset="1" stop-color="#478728" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <text x="200" y="38" text-anchor="middle" fill="url(#heading-fill)"
+        font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+        font-size="28" font-weight="700" letter-spacing="5">HOUSE OF DRAPHY</text>
+  <rect x="14" y="50" width="372" height="1.4" fill="url(#rule)"/>
+  <circle cx="10" cy="50.7" r="2" fill="#478728"/>
+  <circle cx="390" cy="50.7" r="2" fill="#478728"/>
+</svg>
