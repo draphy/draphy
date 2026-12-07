@@ -111,6 +111,8 @@ query ViewerLogin {
 
 # activeOnly: false intentionally keeps former public sponsors on the wall.
 # GitHub's default is true; change this to true to show only current sponsors.
+# privacyLevel is requested as a second line of defense: merge_sponsors only
+# accepts explicitly public nodes even though the query already filters them.
 SPONSORSHIPS_QUERY = """
 query SponsorshipsAsMaintainer($after: String) {
   viewer {
@@ -125,6 +127,7 @@ query SponsorshipsAsMaintainer($after: String) {
       nodes {
         createdAt
         paymentSource
+        privacyLevel
         sponsorEntity {
           __typename
           ... on User { id login }
@@ -207,6 +210,20 @@ def _safe_message(text: str, token: str) -> str:
     return " ".join(text.split())[:MAX_ERROR_DETAIL]
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the PAT is never forwarded to another URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise SponsorsError(
+            f"GitHub GraphQL redirect blocked: HTTP {code}"
+        )
+
+
+def _open_graphql(request: urllib.request.Request) -> Any:
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    return opener.open(request, timeout=API_TIMEOUT)
+
+
 def graphql(
     token: str,
     query: str,
@@ -224,7 +241,7 @@ def graphql(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
+        with _open_graphql(request) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         try:
@@ -381,7 +398,10 @@ def fetch_sponsorships(token: str) -> list[dict[str, Any]]:
         SPONSORSHIPS_QUERY,
         ("viewer", "sponsorshipsAsMaintainer"),
         require_nodes=True,
-        usable=lambda node: _entity(node, "sponsorEntity") is not None,
+        usable=lambda node: (
+            _is_public_sponsorship(node)
+            and _entity(node, "sponsorEntity") is not None
+        ),
     )
 
 
@@ -427,6 +447,19 @@ def _earlier(left: str, right: str) -> bool:
     return (left or MISSING_DATE) < (right or MISSING_DATE)
 
 
+def _is_public_sponsorship(node: Any) -> bool:
+    """Return True only for explicitly public sponsorships.
+
+    The GraphQL query already asks GitHub to exclude private sponsorships.
+    This check is a second line of defense so a private node can never reach
+    the renderer if the API filter is ignored, changed, or bypassed.
+    """
+    return (
+        isinstance(node, dict)
+        and node.get("privacyLevel") == "PUBLIC"
+    )
+
+
 def _has_github_payment(node: dict[str, Any]) -> bool:
     """Return False only when every payment is explicitly Patreon-funded.
 
@@ -467,6 +500,8 @@ def _public_github_sponsor_ids(
 ) -> set[str]:
     sponsor_ids: set[str] = set()
     for node in sponsorships:
+        if not _is_public_sponsorship(node):
+            continue
         entity = _entity(node, "sponsorEntity")
         if entity is not None and _has_github_payment(node):
             sponsor_ids.add(entity[0])
@@ -625,9 +660,9 @@ def merge_sponsors(
 ) -> list[Sponsor]:
     """Join public sponsorships with lifetime totals and rank the result.
 
-    Private sponsors are excluded by the GraphQL query. The join also ignores
-    lifetime-only entries, which keeps private sponsors out even if the
-    lifetime query returns them.
+    Private sponsors are excluded by the GraphQL query and by an explicit
+    client-side privacy check. The join also ignores lifetime-only entries,
+    which keeps private sponsors out even if the lifetime query returns them.
 
     GitHub has no privacy filter on lifetime totals. The activity fallback
     also includes private sponsorships. If a sponsor has both public and
@@ -643,6 +678,8 @@ def merge_sponsors(
     """
     public: dict[str, Sponsor] = {}
     for node in sponsorships:
+        if not _is_public_sponsorship(node):
+            continue
         entity = _entity(node, "sponsorEntity")
         if entity is None:
             continue

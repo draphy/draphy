@@ -29,10 +29,12 @@ def sponsorship(
     login: str,
     created_at: str,
     payment_source: str | None = "GITHUB",
+    privacy_level: str = "PUBLIC",
 ) -> dict:
     return {
         "createdAt": created_at,
         "paymentSource": payment_source,
+        "privacyLevel": privacy_level,
         "sponsorEntity": {"id": sponsor_id, "login": login},
     }
 
@@ -228,6 +230,51 @@ class RankingTests(unittest.TestCase):
                 ],
                 [],
             )
+
+    def test_private_sponsorships_are_never_rendered(self) -> None:
+        result = sponsors.merge_sponsors(
+            [
+                sponsorship(
+                    "1",
+                    "private",
+                    "2023-01-01T00:00:00Z",
+                    privacy_level="PRIVATE",
+                ),
+                sponsorship(
+                    "2",
+                    "public",
+                    "2024-01-01T00:00:00Z",
+                ),
+            ],
+            [
+                lifetime("1", "private", 9000),
+                lifetime("2", "public", 100),
+            ],
+        )
+
+        self.assertEqual([item.login for item in result], ["public"])
+        self.assertEqual([item.lifetime_cents for item in result], [100])
+
+    def test_private_only_sponsorships_do_not_require_lifetime(self) -> None:
+        result = sponsors.merge_sponsors(
+            [
+                sponsorship(
+                    "1",
+                    "private",
+                    "2023-01-01T00:00:00Z",
+                    privacy_level="PRIVATE",
+                )
+            ],
+            [],
+        )
+
+        self.assertEqual(result, [])
+
+    def test_missing_privacy_level_is_not_treated_as_public(self) -> None:
+        node = sponsorship("1", "unknown", "2024-01-01T00:00:00Z")
+        node.pop("privacyLevel")
+
+        self.assertEqual(sponsors.merge_sponsors([node], []), [])
 
     def test_can_rank_by_earliest_when_lifetime_is_unavailable(self) -> None:
         result = sponsors.merge_sponsors(
@@ -692,13 +739,35 @@ class GraphQLTests(unittest.TestCase):
         body = json.dumps({"data": {"viewer": {"login": "draphy"}}}).encode()
 
         with mock.patch.object(
-            sponsors.urllib.request,
-            "urlopen",
+            sponsors,
+            "_open_graphql",
             return_value=FakeResponse(body),
         ):
             data = sponsors.graphql("token", "query")
 
         self.assertEqual(data, {"viewer": {"login": "draphy"}})
+
+    def test_redirects_are_blocked_without_leaking_the_target(self) -> None:
+        handler = sponsors._NoRedirectHandler()
+        request = sponsors.urllib.request.Request(
+            sponsors.GRAPHQL_URL,
+            method="POST",
+        )
+
+        with self.assertRaises(sponsors.SponsorsError) as caught:
+            handler.redirect_request(
+                request,
+                None,
+                302,
+                "Found",
+                {},
+                "https://example.invalid/collect",
+            )
+
+        message = str(caught.exception)
+        self.assertIn("redirect blocked", message)
+        self.assertIn("302", message)
+        self.assertNotIn("example.invalid", message)
 
     def test_http_error_is_truncated_and_redacted(self) -> None:
         token = FAKE_TOKEN
@@ -712,8 +781,8 @@ class GraphQLTests(unittest.TestCase):
         )
 
         with mock.patch.object(
-            sponsors.urllib.request,
-            "urlopen",
+            sponsors,
+            "_open_graphql",
             side_effect=error,
         ):
             with self.assertRaises(sponsors.SponsorsError) as caught:
@@ -729,8 +798,8 @@ class GraphQLTests(unittest.TestCase):
         error = urllib.error.URLError("timed out")
 
         with mock.patch.object(
-            sponsors.urllib.request,
-            "urlopen",
+            sponsors,
+            "_open_graphql",
             side_effect=error,
         ):
             with self.assertRaisesRegex(
@@ -741,8 +810,8 @@ class GraphQLTests(unittest.TestCase):
 
     def test_invalid_json_fails(self) -> None:
         with mock.patch.object(
-            sponsors.urllib.request,
-            "urlopen",
+            sponsors,
+            "_open_graphql",
             return_value=FakeResponse(b"<html>not json</html>"),
         ):
             with self.assertRaisesRegex(
@@ -753,8 +822,8 @@ class GraphQLTests(unittest.TestCase):
 
     def test_non_object_json_fails(self) -> None:
         with mock.patch.object(
-            sponsors.urllib.request,
-            "urlopen",
+            sponsors,
+            "_open_graphql",
             return_value=FakeResponse(b"[]"),
         ):
             with self.assertRaisesRegex(
@@ -769,8 +838,8 @@ class GraphQLTests(unittest.TestCase):
         ).encode()
 
         with mock.patch.object(
-            sponsors.urllib.request,
-            "urlopen",
+            sponsors,
+            "_open_graphql",
             return_value=FakeResponse(body),
         ):
             with self.assertRaisesRegex(
@@ -796,8 +865,8 @@ class GraphQLTests(unittest.TestCase):
         ).encode()
 
         with mock.patch.object(
-            sponsors.urllib.request,
-            "urlopen",
+            sponsors,
+            "_open_graphql",
             return_value=FakeResponse(body),
         ):
             with self.assertRaises(sponsors.SponsorsError) as caught:
@@ -815,8 +884,8 @@ class GraphQLTests(unittest.TestCase):
         ).encode()
 
         with mock.patch.object(
-            sponsors.urllib.request,
-            "urlopen",
+            sponsors,
+            "_open_graphql",
             return_value=FakeResponse(body),
         ):
             with self.assertRaises(sponsors.SponsorsError) as caught:
@@ -828,8 +897,8 @@ class GraphQLTests(unittest.TestCase):
         with (
             mock.patch.object(sponsors, "MAX_RESPONSE_BYTES", 10),
             mock.patch.object(
-                sponsors.urllib.request,
-                "urlopen",
+                sponsors,
+                "_open_graphql",
                 return_value=FakeResponse(b"x" * 11),
             ),
         ):
@@ -1196,6 +1265,7 @@ class QueryTests(unittest.TestCase):
     def test_sponsorships_are_public_and_include_former_sponsors(self) -> None:
         self.assertIn("includePrivate: false", sponsors.SPONSORSHIPS_QUERY)
         self.assertIn("activeOnly: false", sponsors.SPONSORSHIPS_QUERY)
+        self.assertIn("privacyLevel", sponsors.SPONSORSHIPS_QUERY)
         self.assertIn("paymentSource", sponsors.SPONSORSHIPS_QUERY)
 
     def test_lifetime_query_requests_total_count(self) -> None:
@@ -1223,10 +1293,29 @@ class SponsorshipFetchTests(unittest.TestCase):
         kwargs = fetch.call_args.kwargs
         self.assertTrue(kwargs["require_nodes"])
         usable = kwargs["usable"]
-        self.assertFalse(usable({"sponsorEntity": None}))
-        self.assertFalse(usable({"sponsorEntity": {"id": "1"}}))
-        self.assertTrue(
+        self.assertFalse(
+            usable({"privacyLevel": "PUBLIC", "sponsorEntity": None})
+        )
+        self.assertFalse(
+            usable({
+                "privacyLevel": "PUBLIC",
+                "sponsorEntity": {"id": "1"},
+            })
+        )
+        self.assertFalse(
+            usable({
+                "privacyLevel": "PRIVATE",
+                "sponsorEntity": {"id": "1", "login": "octocat"},
+            })
+        )
+        self.assertFalse(
             usable({"sponsorEntity": {"id": "1", "login": "octocat"}})
+        )
+        self.assertTrue(
+            usable({
+                "privacyLevel": "PUBLIC",
+                "sponsorEntity": {"id": "1", "login": "octocat"},
+            })
         )
 
 
@@ -1349,6 +1438,33 @@ class LifetimeFallbackTests(unittest.TestCase):
                         "patreon",
                         "2024-01-01T00:00:00Z",
                         payment_source="PATREON",
+                    )
+                ],
+            )
+
+        self.assertEqual(values, [])
+        fetch_activities.assert_not_called()
+
+    def test_does_not_fetch_activities_for_private_sponsors(self) -> None:
+        with (
+            mock.patch.object(
+                sponsors,
+                "fetch_lifetime_values",
+                return_value=[],
+            ),
+            mock.patch.object(
+                sponsors,
+                "fetch_sponsor_activities",
+            ) as fetch_activities,
+        ):
+            values = sponsors.ensure_lifetime_values(
+                "token",
+                [
+                    sponsorship(
+                        "1",
+                        "private",
+                        "2024-01-01T00:00:00Z",
+                        privacy_level="PRIVATE",
                     )
                 ],
             )
