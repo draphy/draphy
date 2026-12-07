@@ -6,7 +6,8 @@
 <p align="center">Thank you for keeping me building what I love.</p>
 
 <p align="center">
-  <a href="https://github.com/pablogpz" title="Top sponsor: @pablogpz"><img src="https://wsrv.nl/?url=github.com/pablogpz.png&amp;w=96&amp;h=96&amp;fit=cover&amp;mask=circle&amp;output=png&amp;maxage=1d" width="48" alt="@pablogpz"><img src="images/rank-1.svg" width="22" align="middle" alt="Top sponsor"></a>
+  <a href="https://github.com/EA-Williams" title="Top sponsor: @EA-Williams"><img src="https://wsrv.nl/?url=github.com/EA-Williams.png&amp;w=96&amp;h=96&amp;fit=cover&amp;mask=circle&amp;output=png&amp;maxage=1d" width="48" alt="@EA-Williams"><img src="images/rank-1.svg" width="22" align="middle" alt="Top sponsor"></a>&nbsp;&nbsp;
+  <a href="https://github.com/pablogpz" title="Second sponsor: @pablogpz"><img src="https://wsrv.nl/?url=github.com/pablogpz.png&amp;w=96&amp;h=96&amp;fit=cover&amp;mask=circle&amp;output=png&amp;maxage=1d" width="48" alt="@pablogpz"><img src="images/rank-2.svg" width="22" align="middle" alt="Second sponsor"></a>
 </p>
 
 <p align="center"><sub><sub>ⓘ Ranked by GitHub lifetime support.</sub></sub></p>
