@@ -12,6 +12,7 @@ import tempfile
 import unittest
 import urllib.error
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -39,6 +40,28 @@ def sponsorship(
 def lifetime(sponsor_id: str, login: str, amount: int | None) -> dict:
     return {
         "amountInCents": amount,
+        "sponsor": {"id": sponsor_id, "login": login},
+    }
+
+
+def activity(
+    sponsor_id: str,
+    login: str,
+    action: str,
+    timestamp: str,
+    price: int,
+    *,
+    one_time: bool = False,
+    payment_source: str | None = "GITHUB",
+) -> dict:
+    return {
+        "action": action,
+        "timestamp": timestamp,
+        "paymentSource": payment_source,
+        "sponsorsTier": {
+            "monthlyPriceInDollars": price,
+            "isOneTime": one_time,
+        },
         "sponsor": {"id": sponsor_id, "login": login},
     }
 
@@ -206,6 +229,19 @@ class RankingTests(unittest.TestCase):
                 [],
             )
 
+    def test_can_rank_by_earliest_when_lifetime_is_unavailable(self) -> None:
+        result = sponsors.merge_sponsors(
+            [
+                sponsorship("1", "late", "2024-05-01T00:00:00Z"),
+                sponsorship("2", "early", "2023-01-01T00:00:00Z"),
+            ],
+            [],
+            require_lifetime=False,
+        )
+
+        self.assertEqual([item.login for item in result], ["early", "late"])
+        self.assertEqual([item.lifetime_cents for item in result], [0, 0])
+
     def test_patreon_only_sponsors_do_not_require_lifetime_values(self) -> None:
         result = sponsors.merge_sponsors(
             [
@@ -300,6 +336,339 @@ class RankingTests(unittest.TestCase):
 
     def test_empty_state(self) -> None:
         self.assertEqual(sponsors.merge_sponsors([], []), [])
+
+
+class ActivityLifetimeTests(unittest.TestCase):
+    NOW = datetime(2024, 3, 15, tzinfo=timezone.utc)
+
+    def test_one_time_sponsorship_counts_once(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "one-time",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    20,
+                    one_time=True,
+                )
+            ],
+            now=self.NOW,
+        )
+
+        self.assertEqual(values[0]["amountInCents"], 2000)
+        self.assertEqual(values[0]["sponsor"]["login"], "one-time")
+
+    def test_monthly_sponsorship_counts_calendar_months(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "monthly",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    5,
+                )
+            ],
+            now=self.NOW,
+        )
+
+        # January, February, and March.
+        self.assertEqual(values[0]["amountInCents"], 1500)
+
+    def test_monthly_charges_handle_month_and_year_boundaries(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "month-end",
+                    "NEW_SPONSORSHIP",
+                    "2023-01-31T00:00:00Z",
+                    5,
+                ),
+                activity(
+                    "1",
+                    "month-end",
+                    "CANCELLED_SPONSORSHIP",
+                    "2023-03-01T00:00:00Z",
+                    5,
+                ),
+                activity(
+                    "2",
+                    "leap-day",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-31T00:00:00Z",
+                    5,
+                ),
+                activity(
+                    "2",
+                    "leap-day",
+                    "CANCELLED_SPONSORSHIP",
+                    "2024-03-01T00:00:00Z",
+                    5,
+                ),
+                activity(
+                    "3",
+                    "year-end",
+                    "NEW_SPONSORSHIP",
+                    "2023-12-31T00:00:00Z",
+                    5,
+                ),
+                activity(
+                    "3",
+                    "year-end",
+                    "CANCELLED_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    5,
+                ),
+            ],
+            now=self.NOW,
+        )
+
+        totals = {
+            value["sponsor"]["login"]: value["amountInCents"] for value in values
+        }
+        self.assertEqual(
+            totals,
+            {
+                "month-end": 1000,  # January and February.
+                "leap-day": 1000,  # January and February across the leap day.
+                "year-end": 500,  # December only.
+            },
+        )
+
+    def test_tier_change_closes_the_previous_monthly_plan(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "monthly",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    5,
+                ),
+                activity(
+                    "1",
+                    "monthly",
+                    "TIER_CHANGE",
+                    "2024-02-01T00:00:00Z",
+                    10,
+                ),
+                activity(
+                    "1",
+                    "monthly",
+                    "CANCELLED_SPONSORSHIP",
+                    "2024-03-01T00:00:00Z",
+                    10,
+                ),
+            ],
+            now=self.NOW,
+        )
+
+        self.assertEqual(values[0]["amountInCents"], 1500)
+
+    def test_cancellation_without_a_tier_still_closes_the_plan(self) -> None:
+        cancellation = activity(
+            "1",
+            "monthly",
+            "CANCELLED_SPONSORSHIP",
+            "2024-03-01T00:00:00Z",
+            5,
+        )
+        cancellation["sponsorsTier"] = None
+
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "monthly",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    5,
+                ),
+                cancellation,
+            ],
+            now=self.NOW,
+        )
+
+        # January and February; the cancellation month is not charged.
+        self.assertEqual(values[0]["amountInCents"], 1000)
+
+    def test_tier_change_to_one_time_closes_the_monthly_plan(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "monthly",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    5,
+                ),
+                activity(
+                    "1",
+                    "monthly",
+                    "TIER_CHANGE",
+                    "2024-02-01T00:00:00Z",
+                    20,
+                    one_time=True,
+                ),
+            ],
+            now=self.NOW,
+        )
+
+        # January's monthly charge plus the one-time change.
+        self.assertEqual(values[0]["amountInCents"], 2500)
+
+    def test_refund_subtracts_the_tier_price(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "refunded",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    20,
+                    one_time=True,
+                ),
+                activity(
+                    "1",
+                    "refunded",
+                    "REFUND",
+                    "2024-01-02T00:00:00Z",
+                    20,
+                    one_time=True,
+                ),
+                activity(
+                    "1",
+                    "refunded",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-03T00:00:00Z",
+                    5,
+                    one_time=True,
+                ),
+            ],
+            now=self.NOW,
+        )
+
+        self.assertEqual(values[0]["amountInCents"], 500)
+
+    def test_ignores_patreon_null_and_unknown_activities(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                None,
+                activity(
+                    "1",
+                    "patreon",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    50,
+                    one_time=True,
+                    payment_source="PATREON",
+                ),
+                activity(
+                    "2",
+                    "unknown",
+                    "PENDING_CHANGE",
+                    "2024-01-01T00:00:00Z",
+                    50,
+                    one_time=True,
+                ),
+                {
+                    "action": "NEW_SPONSORSHIP",
+                    "timestamp": "2024-01-01T00:00:00Z",
+                    "sponsor": None,
+                    "sponsorsTier": {
+                        "monthlyPriceInDollars": 50,
+                        "isOneTime": True,
+                    },
+                },
+            ],
+            now=self.NOW,
+        )
+
+        self.assertEqual(values, [])
+
+    def test_negative_totals_are_clamped_to_zero(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "refund-only",
+                    "REFUND",
+                    "2024-01-01T00:00:00Z",
+                    20,
+                    one_time=True,
+                )
+            ],
+            now=self.NOW,
+        )
+
+        self.assertEqual(values[0]["amountInCents"], 0)
+
+    def test_activities_are_processed_in_timestamp_order(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "monthly",
+                    "TIER_CHANGE",
+                    "2024-03-01T00:00:00Z",
+                    20,
+                ),
+                activity(
+                    "1",
+                    "monthly",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    5,
+                ),
+            ],
+            now=datetime(2024, 5, 15, tzinfo=timezone.utc),
+        )
+
+        # January and February at $5, then March through May at $20.
+        self.assertEqual(values[0]["amountInCents"], 7000)
+
+    def test_naive_now_is_treated_as_utc(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "monthly",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    5,
+                )
+            ],
+            now=datetime(2024, 3, 15),
+        )
+
+        self.assertEqual(values[0]["amountInCents"], 1500)
+
+    def test_activities_without_a_valid_timestamp_are_skipped(self) -> None:
+        values = sponsors.lifetime_values_from_activities(
+            [
+                activity(
+                    "1",
+                    "monthly",
+                    "NEW_SPONSORSHIP",
+                    "not-a-timestamp",
+                    50,
+                ),
+                activity(
+                    "2",
+                    "valid",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    5,
+                ),
+            ],
+            now=self.NOW,
+        )
+
+        self.assertEqual(len(values), 1)
+        self.assertEqual(values[0]["sponsor"]["login"], "valid")
+        self.assertEqual(values[0]["amountInCents"], 1500)
 
 
 class FakeResponse:
@@ -574,6 +943,52 @@ class FetchConnectionTests(unittest.TestCase):
                     require_nodes=True,
                 )
 
+    def test_null_nodes_can_be_allowed_for_connections_that_use_them(self) -> None:
+        page = {
+            "viewer": {
+                "lifetimeReceivedSponsorshipValues": {
+                    "totalCount": 2,
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [None, None],
+                }
+            }
+        }
+
+        with mock.patch.object(sponsors, "graphql", return_value=page):
+            nodes = sponsors.fetch_connection(
+                "token",
+                "query",
+                ("viewer", "lifetimeReceivedSponsorshipValues"),
+                require_nodes=True,
+                require_usable=False,
+            )
+
+        self.assertEqual(nodes, [])
+
+    def test_null_nodes_still_fail_when_the_connection_is_truncated(self) -> None:
+        page = {
+            "viewer": {
+                "lifetimeReceivedSponsorshipValues": {
+                    "totalCount": 2,
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [None],
+                }
+            }
+        }
+
+        with mock.patch.object(sponsors, "graphql", return_value=page):
+            with self.assertRaisesRegex(
+                sponsors.SponsorsError,
+                "fewer nodes than totalCount",
+            ):
+                sponsors.fetch_connection(
+                    "token",
+                    "query",
+                    ("viewer", "lifetimeReceivedSponsorshipValues"),
+                    require_nodes=True,
+                    require_usable=False,
+                )
+
     def test_positive_total_count_with_only_unusable_entities_fails(self) -> None:
         page = {
             "viewer": {
@@ -786,6 +1201,15 @@ class QueryTests(unittest.TestCase):
     def test_lifetime_query_requests_total_count(self) -> None:
         self.assertIn("totalCount", sponsors.LIFETIME_QUERY)
 
+    def test_activity_query_can_rebuild_lifetime_values(self) -> None:
+        self.assertIn("totalCount", sponsors.ACTIVITIES_QUERY)
+        self.assertIn("period: ALL", sponsors.ACTIVITIES_QUERY)
+        self.assertIn("includePrivate: true", sponsors.ACTIVITIES_QUERY)
+        self.assertIn("field: TIMESTAMP", sponsors.ACTIVITIES_QUERY)
+        self.assertIn("monthlyPriceInDollars", sponsors.ACTIVITIES_QUERY)
+        self.assertIn("isOneTime", sponsors.ACTIVITIES_QUERY)
+        self.assertIn("paymentSource", sponsors.ACTIVITIES_QUERY)
+
 
 class SponsorshipFetchTests(unittest.TestCase):
     def test_fetch_sponsorships_only_accepts_usable_entities(self) -> None:
@@ -817,6 +1241,7 @@ class LifetimeFetchTests(unittest.TestCase):
 
         kwargs = fetch.call_args.kwargs
         self.assertTrue(kwargs["require_nodes"])
+        self.assertFalse(kwargs["require_usable"])
         usable = kwargs["usable"]
         self.assertFalse(usable({"sponsor": None, "amountInCents": 100}))
         self.assertFalse(
@@ -831,6 +1256,179 @@ class LifetimeFetchTests(unittest.TestCase):
         self.assertTrue(
             usable({"sponsor": {"id": "1", "login": "x"}, "amountInCents": 0})
         )
+
+    def test_fetch_sponsor_activities_allows_null_nodes(self) -> None:
+        with mock.patch.object(
+            sponsors,
+            "fetch_connection",
+            return_value=[],
+        ) as fetch:
+            sponsors.fetch_sponsor_activities("token")
+
+        kwargs = fetch.call_args.kwargs
+        self.assertTrue(kwargs["require_nodes"])
+        self.assertFalse(kwargs["require_usable"])
+        self.assertEqual(
+            fetch.call_args.args[2],
+            ("viewer", "sponsorsActivities"),
+        )
+
+
+class LifetimeFallbackTests(unittest.TestCase):
+    def test_uses_lifetime_values_when_they_are_available(self) -> None:
+        with (
+            mock.patch.object(
+                sponsors,
+                "fetch_lifetime_values",
+                return_value=[lifetime("1", "sponsor", 500)],
+            ) as fetch_lifetime,
+            mock.patch.object(
+                sponsors,
+                "fetch_sponsor_activities",
+            ) as fetch_activities,
+        ):
+            values = sponsors.ensure_lifetime_values(
+                "token",
+                [sponsorship("1", "sponsor", "2024-01-01T00:00:00Z")],
+            )
+
+        self.assertEqual(values, [lifetime("1", "sponsor", 500)])
+        fetch_lifetime.assert_called_once_with("token")
+        fetch_activities.assert_not_called()
+
+    def test_fills_missing_values_from_the_activity_log(self) -> None:
+        fallback = lifetime("1", "sponsor", 1200)
+        with (
+            mock.patch.object(
+                sponsors,
+                "fetch_lifetime_values",
+                return_value=[],
+            ),
+            mock.patch.object(
+                sponsors,
+                "fetch_sponsor_activities",
+                return_value=[activity(
+                    "1",
+                    "sponsor",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    12,
+                )],
+            ) as fetch_activities,
+            mock.patch.object(
+                sponsors,
+                "lifetime_values_from_activities",
+                return_value=[fallback],
+            ),
+        ):
+            values = sponsors.ensure_lifetime_values(
+                "token",
+                [sponsorship("1", "sponsor", "2024-01-01T00:00:00Z")],
+            )
+
+        self.assertEqual(values, [fallback])
+        fetch_activities.assert_called_once_with("token")
+
+    def test_does_not_fetch_activities_for_patreon_only_sponsors(self) -> None:
+        with (
+            mock.patch.object(
+                sponsors,
+                "fetch_lifetime_values",
+                return_value=[],
+            ),
+            mock.patch.object(
+                sponsors,
+                "fetch_sponsor_activities",
+            ) as fetch_activities,
+        ):
+            values = sponsors.ensure_lifetime_values(
+                "token",
+                [
+                    sponsorship(
+                        "1",
+                        "patreon",
+                        "2024-01-01T00:00:00Z",
+                        payment_source="PATREON",
+                    )
+                ],
+            )
+
+        self.assertEqual(values, [])
+        fetch_activities.assert_not_called()
+
+    def test_keeps_only_fallback_values_for_missing_sponsors(self) -> None:
+        with (
+            mock.patch.object(
+                sponsors,
+                "fetch_lifetime_values",
+                return_value=[lifetime("1", "known", 500)],
+            ),
+            mock.patch.object(
+                sponsors,
+                "fetch_sponsor_activities",
+                return_value=[activity(
+                    "2",
+                    "missing",
+                    "NEW_SPONSORSHIP",
+                    "2024-01-01T00:00:00Z",
+                    10,
+                )],
+            ),
+            mock.patch.object(
+                sponsors,
+                "lifetime_values_from_activities",
+                return_value=[
+                    lifetime("1", "known", 999),
+                    lifetime("2", "missing", 1000),
+                ],
+            ),
+        ):
+            values = sponsors.ensure_lifetime_values(
+                "token",
+                [
+                    sponsorship("1", "known", "2024-01-01T00:00:00Z"),
+                    sponsorship("2", "missing", "2024-01-01T00:00:00Z"),
+                ],
+            )
+
+        self.assertEqual(
+            values,
+            [lifetime("1", "known", 500), lifetime("2", "missing", 1000)],
+        )
+
+    def test_keeps_lifetime_values_when_the_activity_log_fails(self) -> None:
+        with (
+            mock.patch.object(
+                sponsors,
+                "fetch_lifetime_values",
+                return_value=[lifetime("1", "known", 500)],
+            ),
+            mock.patch.object(
+                sponsors,
+                "fetch_sponsor_activities",
+                side_effect=sponsors.SponsorsError("activity log unavailable"),
+            ),
+            mock.patch.object(
+                sponsors,
+                "lifetime_values_from_activities",
+            ) as from_activities,
+            mock.patch.object(
+                sponsors.sys,
+                "stderr",
+                new_callable=io.StringIO,
+            ) as stderr,
+        ):
+            values = sponsors.ensure_lifetime_values(
+                "token",
+                [
+                    sponsorship("1", "known", "2024-01-01T00:00:00Z"),
+                    sponsorship("2", "missing", "2024-01-01T00:00:00Z"),
+                ],
+            )
+
+        self.assertEqual(values, [lifetime("1", "known", 500)])
+        self.assertIn("activity log unavailable", stderr.getvalue())
+        from_activities.assert_not_called()
 
 
 class ViewerTests(unittest.TestCase):
@@ -866,6 +1464,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(sponsors.main(), 1)
 
         self.assertIn("SPONSORS_TOKEN is not set", stderr.getvalue())
+        self.assertIn("read:user and read:org", stderr.getvalue())
 
     def test_malformed_token_is_rejected_without_echoing_it(self) -> None:
         token = "ghp_" + "x" * 18 + "\n" + "x" * 18
@@ -960,6 +1559,221 @@ class MainTests(unittest.TestCase):
         output = stdout.getvalue() + stderr.getvalue()
         self.assertNotIn(token, output)
         self.assertIn("0 public sponsor(s)", stdout.getvalue())
+
+    def test_success_warns_when_lifetime_values_are_unavailable(self) -> None:
+        token = FAKE_TOKEN
+        with mock.patch.dict(
+            sponsors.os.environ,
+            {"SPONSORS_TOKEN": token},
+            clear=True,
+        ):
+            with (
+                mock.patch.object(
+                    sponsors,
+                    "fetch_viewer_login",
+                    return_value="draphy",
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "fetch_sponsorships",
+                    return_value=[
+                        sponsorship("1", "sponsor", "2024-01-01T00:00:00Z")
+                    ],
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "ensure_lifetime_values",
+                    return_value=[],
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "update_files",
+                    return_value=(False, False),
+                ),
+                mock.patch.object(
+                    sponsors.sys,
+                    "stdout",
+                    new_callable=io.StringIO,
+                ) as stdout,
+                mock.patch.object(
+                    sponsors.sys,
+                    "stderr",
+                    new_callable=io.StringIO,
+                ) as stderr,
+            ):
+                self.assertEqual(sponsors.main(), 0)
+
+        self.assertNotIn(token, stdout.getvalue() + stderr.getvalue())
+        self.assertIn("1 public sponsor(s)", stdout.getvalue())
+        self.assertIn("ranking by earliest support", stderr.getvalue())
+
+    def test_success_does_not_warn_when_lifetime_values_are_present(self) -> None:
+        token = FAKE_TOKEN
+        with mock.patch.dict(
+            sponsors.os.environ,
+            {"SPONSORS_TOKEN": token},
+            clear=True,
+        ):
+            with (
+                mock.patch.object(
+                    sponsors,
+                    "fetch_viewer_login",
+                    return_value="draphy",
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "fetch_sponsorships",
+                    return_value=[
+                        sponsorship("1", "sponsor", "2024-01-01T00:00:00Z")
+                    ],
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "ensure_lifetime_values",
+                    return_value=[lifetime("1", "sponsor", 500)],
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "update_files",
+                    return_value=(False, False),
+                ),
+                mock.patch.object(
+                    sponsors.sys,
+                    "stdout",
+                    new_callable=io.StringIO,
+                ),
+                mock.patch.object(
+                    sponsors.sys,
+                    "stderr",
+                    new_callable=io.StringIO,
+                ) as stderr,
+            ):
+                self.assertEqual(sponsors.main(), 0)
+
+        self.assertNotIn("ranking by earliest support", stderr.getvalue())
+
+
+class FallbackFlowTests(unittest.TestCase):
+    def test_main_survives_null_lifetime_nodes_and_ranks_by_activity(self) -> None:
+        token = FAKE_TOKEN
+
+        def fake_graphql(
+            token_arg: str,
+            query: str,
+            variables: dict | None = None,
+        ) -> dict:
+            self.assertEqual(token_arg, token)
+            if "ViewerLogin" in query:
+                return {"viewer": {"login": "draphy"}}
+            if "SponsorshipsAsMaintainer" in query:
+                return {
+                    "viewer": {
+                        "sponsorshipsAsMaintainer": {
+                            "totalCount": 2,
+                            "pageInfo": {
+                                "hasNextPage": False,
+                                "endCursor": None,
+                            },
+                            "nodes": [
+                                sponsorship(
+                                    "1",
+                                    "pablogpz",
+                                    "2023-01-01T00:00:00Z",
+                                ),
+                                sponsorship(
+                                    "2",
+                                    "EA-Williams",
+                                    "2024-01-01T00:00:00Z",
+                                ),
+                            ],
+                        }
+                    }
+                }
+            if "LifetimeSponsorshipValues" in query:
+                return {
+                    "viewer": {
+                        "lifetimeReceivedSponsorshipValues": {
+                            "totalCount": 2,
+                            "pageInfo": {
+                                "hasNextPage": False,
+                                "endCursor": None,
+                            },
+                            "nodes": [None, None],
+                        }
+                    }
+                }
+            if "SponsorActivities" in query:
+                return {
+                    "viewer": {
+                        "sponsorsActivities": {
+                            "totalCount": 2,
+                            "pageInfo": {
+                                "hasNextPage": False,
+                                "endCursor": None,
+                            },
+                            "nodes": [
+                                activity(
+                                    "1",
+                                    "pablogpz",
+                                    "NEW_SPONSORSHIP",
+                                    "2023-01-01T00:00:00Z",
+                                    50,
+                                    one_time=True,
+                                ),
+                                activity(
+                                    "2",
+                                    "EA-Williams",
+                                    "NEW_SPONSORSHIP",
+                                    "2024-01-01T00:00:00Z",
+                                    10,
+                                    one_time=True,
+                                ),
+                            ],
+                        }
+                    }
+                }
+            raise AssertionError(f"unexpected query: {query}")
+
+        with mock.patch.dict(
+            sponsors.os.environ,
+            {"SPONSORS_TOKEN": token},
+            clear=True,
+        ):
+            with (
+                mock.patch.object(
+                    sponsors,
+                    "graphql",
+                    side_effect=fake_graphql,
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "update_files",
+                    return_value=(False, False),
+                ) as update_files,
+                mock.patch.object(
+                    sponsors.sys,
+                    "stdout",
+                    new_callable=io.StringIO,
+                ) as stdout,
+                mock.patch.object(
+                    sponsors.sys,
+                    "stderr",
+                    new_callable=io.StringIO,
+                ) as stderr,
+            ):
+                self.assertEqual(sponsors.main(), 0)
+
+        merged = update_files.call_args.args[0]
+        self.assertEqual(
+            [item.login for item in merged],
+            ["pablogpz", "EA-Williams"],
+        )
+        self.assertEqual(
+            [item.lifetime_cents for item in merged],
+            [5000, 1000],
+        )
+        self.assertNotIn("ranking by earliest support", stderr.getvalue())
+        self.assertNotIn(token, stdout.getvalue() + stderr.getvalue())
 
 
 class RenderingTests(unittest.TestCase):
@@ -1091,6 +1905,20 @@ class RenderingTests(unittest.TestCase):
             section.index(sponsors.RANK_NOTE),
             section.index(sponsors.ALL_SPONSORS_DARK_IMAGE),
         )
+
+    def test_ranking_note_falls_back_to_earliest_support(self) -> None:
+        section = sponsors.render_readme_section([sponsor("octocat", 0)])
+
+        self.assertIn(sponsors.FALLBACK_RANK_NOTE, section)
+        self.assertNotIn(sponsors.RANK_NOTE, section)
+
+    def test_ranking_note_uses_lifetime_when_any_total_is_known(self) -> None:
+        section = sponsors.render_readme_section(
+            [sponsor("octocat", 0), sponsor("hubot", 1)]
+        )
+
+        self.assertIn(sponsors.RANK_NOTE, section)
+        self.assertNotIn(sponsors.FALLBACK_RANK_NOTE, section)
 
     def test_social_footer_has_clickable_profile_links(self) -> None:
         section = sponsors.render_readme_section([sponsor("octocat", 1)])

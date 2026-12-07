@@ -55,7 +55,7 @@ jobs:
           python-version: "3.12"
 
       # SPONSORS_TOKEN is a classic PAT owned by the sponsored personal
-      # account. It needs only the read:user scope.
+      # account. It needs the read:user and read:org scopes.
       - name: Update sponsor sections
         env:
           SPONSORS_TOKEN: ${{ secrets.SPONSORS_TOKEN }}

@@ -3,12 +3,19 @@
 
 The workflow must provide a classic personal access token for the personal
 account that owns the GitHub Sponsors profile as ``SPONSORS_TOKEN``. The
-token needs the ``read:user`` scope; GitHub returns an
+token needs the ``read:user`` and ``read:org`` scopes; GitHub returns an
 ``INSUFFICIENT_SCOPES`` error for sponsorship timestamps and payment sources
-without it.
+without ``read:user``, and for the organization branches of the sponsor
+unions without ``read:org``.
 
 The queries use ``viewer``, so the token must belong to the sponsored
-account itself. Organization sponsorships are not supported by this script.
+personal account itself. Sponsorships received by an organization account
+are not supported, but organization sponsors are.
+
+GitHub sometimes returns null nodes from ``lifetimeReceivedSponsorshipValues``
+even when the token has the required scopes. The script falls back to the
+sponsor activity log to estimate lifetime totals in that case, and finally
+ranks by earliest sponsorship if no totals are available at all.
 """
 
 from __future__ import annotations
@@ -23,7 +30,9 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from calendar import monthrange
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -71,6 +80,7 @@ GRATITUDE = "Thank you for keeping me building what I love."
 CTA = "If my work genuinely helps you, show some love and join the family."
 EMPTY = "No sponsors yet. You can be the first."
 RANK_NOTE = "ⓘ Ranked by GitHub lifetime support."
+FALLBACK_RANK_NOTE = "ⓘ Ranked by earliest GitHub support."
 SOCIAL_LINKS = (
     ("draphy.org", "https://draphy.org/", "images/link-website"),
     ("david@draphy.org", "mailto:david@draphy.org", "images/link-email"),
@@ -134,6 +144,40 @@ query LifetimeSponsorshipValues($after: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         amountInCents
+        sponsor {
+          __typename
+          ... on User { id login }
+          ... on Organization { id login }
+        }
+      }
+    }
+  }
+}
+"""
+
+# Fallback for lifetime totals. GitHub can return null nodes from
+# lifetimeReceivedSponsorshipValues even with the correct scopes. The activity
+# log lets us rebuild an estimate from tier prices and event timestamps.
+ACTIVITIES_QUERY = """
+query SponsorActivities($after: String) {
+  viewer {
+    sponsorsActivities(
+      first: 100
+      after: $after
+      period: ALL
+      includePrivate: true
+      orderBy: { field: TIMESTAMP, direction: ASC }
+    ) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        action
+        timestamp
+        paymentSource
+        sponsorsTier {
+          monthlyPriceInDollars
+          isOneTime
+        }
         sponsor {
           __typename
           ... on User { id login }
@@ -252,6 +296,7 @@ def fetch_connection(
     path: tuple[str, ...],
     *,
     require_nodes: bool = False,
+    require_usable: bool = True,
     usable: Callable[[dict[str, Any]], bool] | None = None,
 ) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
@@ -312,11 +357,11 @@ def fetch_connection(
             raise SponsorsError("GraphQL pagination returned a repeated cursor")
         seen_cursors.add(after)
 
-    # A positive count with zero usable nodes means the response was filtered
-    # or malformed. Abort rather than overwrite the sponsor section with an
-    # empty list; this catches null nodes and dicts with unusable entities.
+    # A positive count with zero usable nodes usually means the response was
+    # filtered or malformed. Some connections (notably lifetime sponsorship
+    # values) legitimately contain null nodes, so callers can opt out.
     if require_nodes and total_count is not None:
-        if total_count and not usable_count:
+        if require_usable and total_count and not usable_count:
             raise SponsorsError(
                 "GraphQL connection returned no usable nodes despite "
                 f"totalCount: {'.'.join(path)}"
@@ -346,11 +391,22 @@ def fetch_lifetime_values(token: str) -> list[dict[str, Any]]:
         LIFETIME_QUERY,
         ("viewer", "lifetimeReceivedSponsorshipValues"),
         require_nodes=True,
+        require_usable=False,
         usable=lambda node: (
             _entity(node, "sponsor") is not None
             and type(node.get("amountInCents")) is int
             and node["amountInCents"] >= 0
         ),
+    )
+
+
+def fetch_sponsor_activities(token: str) -> list[dict[str, Any]]:
+    return fetch_connection(
+        token,
+        ACTIVITIES_QUERY,
+        ("viewer", "sponsorsActivities"),
+        require_nodes=True,
+        require_usable=False,
     )
 
 
@@ -390,9 +446,182 @@ def _sort_key(sponsor: Sponsor) -> tuple[int, str, str]:
     )
 
 
+def _lifetime_totals(
+    lifetime_values: Iterable[dict[str, Any]],
+) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for node in lifetime_values:
+        entity = _entity(node, "sponsor")
+        if entity is None:
+            continue
+        sponsor_id, _login = entity
+        amount = node.get("amountInCents")
+        # bool is an int subclass, so use an exact type check.
+        if type(amount) is int and amount >= 0:
+            totals[sponsor_id] = amount
+    return totals
+
+
+def _public_github_sponsor_ids(
+    sponsorships: Iterable[dict[str, Any]],
+) -> set[str]:
+    sponsor_ids: set[str] = set()
+    for node in sponsorships:
+        entity = _entity(node, "sponsorEntity")
+        if entity is not None and _has_github_payment(node):
+            sponsor_ids.add(entity[0])
+    return sponsor_ids
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _add_months(value: datetime, months: int) -> datetime:
+    month_index = value.month - 1 + months
+    year = value.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(value.day, monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
+
+
+def _monthly_charges(since: datetime, until: datetime) -> int:
+    if until <= since:
+        return 1
+    months = (until.year - since.year) * 12 + (until.month - since.month)
+    if _add_months(since, months) < until:
+        months += 1
+    return max(1, months)
+
+
+def _activity_sort_key(node: Any) -> datetime:
+    if isinstance(node, dict):
+        timestamp = _parse_timestamp(node.get("timestamp"))
+        if timestamp is not None:
+            return timestamp
+    return datetime.max.replace(tzinfo=timezone.utc)
+
+
+def lifetime_values_from_activities(
+    activities: Iterable[dict[str, Any]],
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Estimate lifetime totals from the GitHub sponsor activity log.
+
+    The activity log is the fallback when lifetimeReceivedSponsorshipValues
+    returns null nodes. A monthly tier is assumed to charge once per calendar
+    month until a tier change or cancellation; a one-time tier charges once.
+    Refunds subtract the tier price. The estimate is only used for ranking,
+    never rendered as an amount.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+    totals: dict[str, float] = {}
+    monthly: dict[str, tuple[float, datetime]] = {}
+    logins: dict[str, str] = {}
+
+    def add(sponsor_id: str, dollars: float) -> None:
+        totals[sponsor_id] = totals.get(sponsor_id, 0.0) + dollars
+
+    def close(sponsor_id: str, at: datetime) -> None:
+        held = monthly.pop(sponsor_id, None)
+        if held is None:
+            return
+        dollars, since = held
+        add(sponsor_id, dollars * _monthly_charges(since, at))
+
+    for node in sorted(activities, key=_activity_sort_key):
+        if not isinstance(node, dict):
+            continue
+        entity = _entity(node, "sponsor")
+        if entity is None:
+            continue
+        sponsor_id, login = entity
+        logins[sponsor_id] = login
+        if node.get("paymentSource") == "PATREON":
+            continue
+        timestamp = _parse_timestamp(node.get("timestamp"))
+        if timestamp is None:
+            continue
+        action = node.get("action")
+        if action == "CANCELLED_SPONSORSHIP":
+            # Cancellation nodes may omit the tier; closing only needs the
+            # timestamp and the previously recorded monthly plan.
+            close(sponsor_id, timestamp)
+            continue
+        tier = node.get("sponsorsTier")
+        if not isinstance(tier, dict):
+            continue
+        price = tier.get("monthlyPriceInDollars")
+        one_time = tier.get("isOneTime")
+        if type(price) is not int or price < 0 or not isinstance(one_time, bool):
+            continue
+        if action in ("NEW_SPONSORSHIP", "TIER_CHANGE"):
+            close(sponsor_id, timestamp)
+            if one_time:
+                add(sponsor_id, price)
+            else:
+                monthly[sponsor_id] = (float(price), timestamp)
+        elif action == "REFUND":
+            add(sponsor_id, -price)
+
+    for sponsor_id in list(monthly):
+        close(sponsor_id, now)
+
+    return [
+        {
+            "amountInCents": round(max(0.0, dollars) * 100),
+            "sponsor": {"id": sponsor_id, "login": logins[sponsor_id]},
+        }
+        for sponsor_id, dollars in totals.items()
+    ]
+
+
+def ensure_lifetime_values(
+    token: str,
+    sponsorships: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return lifetime totals, filling gaps from the activity log."""
+    values = fetch_lifetime_values(token)
+    missing = _public_github_sponsor_ids(sponsorships) - set(
+        _lifetime_totals(values)
+    )
+    if not missing:
+        return values
+    try:
+        activities = fetch_sponsor_activities(token)
+    except SponsorsError as exc:
+        # The lifetime query already succeeded, so a failure here must not
+        # discard usable data. Ranking falls back to earliest support.
+        print(f"warning: {exc}", file=sys.stderr)
+        return values
+    fallback = lifetime_values_from_activities(activities)
+    values.extend(
+        node
+        for node in fallback
+        if (entity := _entity(node, "sponsor")) is not None
+        and entity[0] in missing
+    )
+    return values
+
+
 def merge_sponsors(
     sponsorships: Iterable[dict[str, Any]],
     lifetime_values: Iterable[dict[str, Any]],
+    *,
+    require_lifetime: bool = True,
 ) -> list[Sponsor]:
     """Join public sponsorships with lifetime totals and rank the result.
 
@@ -400,13 +629,17 @@ def merge_sponsors(
     lifetime-only entries, which keeps private sponsors out even if the
     lifetime query returns them.
 
-    GitHub has no privacy filter on lifetime totals. If a sponsor has both
-    public and private sponsorships, the total used for ranking can include
-    private amounts. Only the public login is rendered, never an amount.
+    GitHub has no privacy filter on lifetime totals. The activity fallback
+    also includes private sponsorships. If a sponsor has both public and
+    private sponsorships, the total used for ranking can include private
+    amounts. Only the public login is rendered, never an amount.
 
     Patreon-only sponsors are kept even though GitHub excludes Patreon
     payments from lifetime totals. Their total is zero and they rank by the
     same earliest-sponsorship tie-breaker as other zero-total sponsors.
+
+    Set ``require_lifetime=False`` to allow ranking by earliest sponsorship
+    when neither the lifetime query nor the activity fallback has totals.
     """
     public: dict[str, Sponsor] = {}
     for node in sponsorships:
@@ -440,29 +673,22 @@ def merge_sponsors(
             current.has_github_payment or has_github_payment,
         )
 
-    totals: dict[str, int] = {}
-    for node in lifetime_values:
-        entity = _entity(node, "sponsor")
-        if entity is None:
-            continue
-        sponsor_id, _login = entity
-        amount = node.get("amountInCents")
-        # bool is an int subclass, so use an exact type check.
-        if type(amount) is int and amount >= 0:
-            totals[sponsor_id] = amount
+    totals = _lifetime_totals(lifetime_values)
 
     # Only GitHub-funded sponsors are expected in the lifetime query. An
-    # all-Patreon sponsor list must not fail as if the token lacked read:user.
+    # all-Patreon sponsor list must not fail as if the token lacked scopes.
     github_sponsors = [
         sponsor for sponsor in public.values() if sponsor.has_github_payment
     ]
-    if github_sponsors and not any(
-        sponsor.id in totals for sponsor in github_sponsors
+    if (
+        require_lifetime
+        and github_sponsors
+        and not any(sponsor.id in totals for sponsor in github_sponsors)
     ):
         raise SponsorsError(
             "GitHub returned no lifetime sponsorship values for "
             "GitHub-funded sponsors. Check that SPONSORS_TOKEN has the "
-            "read:user scope."
+            "read:user and read:org scopes."
         )
 
     merged = [
@@ -603,9 +829,14 @@ def render_sponsor_section(
         for offset in range(0, len(visible), SPONSORS_PER_ROW):
             row = visible[offset : offset + SPONSORS_PER_ROW]
             lines.extend([render_avatar_row(row, offset), ""])
+        note = (
+            RANK_NOTE
+            if any(item.lifetime_cents for item in sponsors)
+            else FALLBACK_RANK_NOTE
+        )
         lines.extend(
             [
-                f'<p align="center"><sub><sub>{RANK_NOTE}</sub></sub></p>',
+                f'<p align="center"><sub><sub>{note}</sub></sub></p>',
                 "",
             ]
         )
@@ -731,7 +962,7 @@ def main() -> int:
     if not token:
         print(
             "error: SPONSORS_TOKEN is not set "
-            f"(classic PAT with read:user for @{EXPECTED_LOGIN})",
+            f"(classic PAT with read:user and read:org for @{EXPECTED_LOGIN})",
             file=sys.stderr,
         )
         return 1
@@ -757,8 +988,21 @@ def main() -> int:
                 f"(@{EXPECTED_LOGIN})"
             )
         sponsorships = fetch_sponsorships(token)
-        lifetime_values = fetch_lifetime_values(token)
-        sponsors = merge_sponsors(sponsorships, lifetime_values)
+        lifetime_values = ensure_lifetime_values(token, sponsorships)
+        missing = _public_github_sponsor_ids(sponsorships) - set(
+            _lifetime_totals(lifetime_values)
+        )
+        if missing:
+            print(
+                "warning: GitHub returned no lifetime values for "
+                f"{len(missing)} sponsor(s); ranking by earliest support",
+                file=sys.stderr,
+            )
+        sponsors = merge_sponsors(
+            sponsorships,
+            lifetime_values,
+            require_lifetime=False,
+        )
         readme_changed, sponsors_changed = update_files(sponsors)
     except SponsorsError as exc:
         print(f"error: {exc}", file=sys.stderr)
