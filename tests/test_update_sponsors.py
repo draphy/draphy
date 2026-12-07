@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import re
@@ -380,6 +381,23 @@ class RankingTests(unittest.TestCase):
         )
 
         self.assertEqual(result, [])
+
+    def test_ignores_non_dict_lifetime_entries(self) -> None:
+        result = sponsors.merge_sponsors(
+            [sponsorship("1", "alpha", "2024-01-01T00:00:00Z")],
+            [
+                None,
+                1,
+                "junk",
+                {"amountInCents": 100, "sponsor": None},
+                lifetime("1", "alpha", 500),
+            ],
+        )
+
+        self.assertEqual(
+            [(item.login, item.lifetime_cents) for item in result],
+            [("alpha", 500)],
+        )
 
     def test_empty_state(self) -> None:
         self.assertEqual(sponsors.merge_sponsors([], []), [])
@@ -794,6 +812,55 @@ class GraphQLTests(unittest.TestCase):
         self.assertIn("check SPONSORS_TOKEN", message)
         self.assertLessEqual(len(message), 600)
 
+    def test_http_error_with_truncated_body_fails_cleanly(self) -> None:
+        class BrokenBody:
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"partial")
+
+            def close(self) -> None:
+                pass
+
+        error = urllib.error.HTTPError(
+            sponsors.GRAPHQL_URL,
+            502,
+            "Bad Gateway",
+            None,
+            BrokenBody(),
+        )
+
+        with mock.patch.object(
+            sponsors,
+            "_open_graphql",
+            side_effect=error,
+        ):
+            with self.assertRaisesRegex(
+                sponsors.SponsorsError,
+                "HTTP 502",
+            ):
+                sponsors.graphql("token", "query")
+
+    def test_truncated_response_fails_cleanly(self) -> None:
+        class TruncatedResponse:
+            def __enter__(self) -> "TruncatedResponse":
+                return self
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+            def read(self, size: int = -1) -> bytes:
+                raise http.client.IncompleteRead(b"partial")
+
+        with mock.patch.object(
+            sponsors,
+            "_open_graphql",
+            return_value=TruncatedResponse(),
+        ):
+            with self.assertRaisesRegex(
+                sponsors.SponsorsError,
+                "request failed",
+            ):
+                sponsors.graphql("token", "query")
+
     def test_url_error_is_reported(self) -> None:
         error = urllib.error.URLError("timed out")
 
@@ -892,6 +959,24 @@ class GraphQLTests(unittest.TestCase):
                 sponsors.graphql(token, "query")
 
         self.assertNotIn(token, str(caught.exception))
+
+    def test_graphql_errors_are_bounded(self) -> None:
+        body = json.dumps(
+            {"errors": [{"message": "x" * 500} for _ in range(200)]}
+        ).encode()
+
+        with mock.patch.object(
+            sponsors,
+            "_open_graphql",
+            return_value=FakeResponse(body),
+        ):
+            with self.assertRaises(sponsors.SponsorsError) as caught:
+                sponsors.graphql("token", "query")
+
+        self.assertLessEqual(
+            len(str(caught.exception)),
+            len("GitHub GraphQL error: ") + sponsors.MAX_ERROR_DETAIL,
+        )
 
     def test_oversized_response_fails(self) -> None:
         with (
@@ -1722,6 +1807,53 @@ class MainTests(unittest.TestCase):
         self.assertNotIn(token, stdout.getvalue() + stderr.getvalue())
         self.assertIn("1 public sponsor(s)", stdout.getvalue())
         self.assertIn("ranking by earliest support", stderr.getvalue())
+
+    def test_unencodable_sponsor_data_fails_cleanly(self) -> None:
+        token = FAKE_TOKEN
+        unencodable = UnicodeEncodeError(
+            "utf-8",
+            "\ud800",
+            0,
+            1,
+            "surrogates not allowed",
+        )
+        with mock.patch.dict(
+            sponsors.os.environ,
+            {"SPONSORS_TOKEN": token},
+            clear=True,
+        ):
+            with (
+                mock.patch.object(
+                    sponsors,
+                    "fetch_viewer_login",
+                    return_value="draphy",
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "fetch_sponsorships",
+                    return_value=[],
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "fetch_lifetime_values",
+                    return_value=[],
+                ),
+                mock.patch.object(
+                    sponsors,
+                    "update_files",
+                    side_effect=unencodable,
+                ),
+                mock.patch.object(
+                    sponsors.sys,
+                    "stderr",
+                    new_callable=io.StringIO,
+                ) as stderr,
+            ):
+                self.assertEqual(sponsors.main(), 1)
+
+        output = stderr.getvalue()
+        self.assertIn("could not update sponsor files", output)
+        self.assertNotIn(token, output)
 
     def test_success_does_not_warn_when_lifetime_values_are_present(self) -> None:
         token = FAKE_TOKEN

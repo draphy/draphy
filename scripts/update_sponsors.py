@@ -21,6 +21,7 @@ ranks by earliest sponsorship if no totals are available at all.
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import os
 import re
@@ -249,7 +250,7 @@ def graphql(
                 "utf-8",
                 errors="replace",
             )
-        except OSError:
+        except (OSError, http.client.HTTPException):
             detail = ""
         message = _safe_message(detail, token)
         if exc.code in (401, 403):
@@ -262,7 +263,7 @@ def graphql(
     except urllib.error.URLError as exc:
         reason = _safe_message(str(exc.reason), token)
         raise SponsorsError(f"GitHub GraphQL request failed: {reason}") from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         reason = _safe_message(str(exc), token)
         raise SponsorsError(f"GitHub GraphQL request failed: {reason}") from exc
 
@@ -288,6 +289,8 @@ def graphql(
         )
         if not messages:
             messages = "unknown error"
+        # Each message is already bounded, but the list itself can be large.
+        messages = messages[:MAX_ERROR_DETAIL]
         raise SponsorsError(f"GitHub GraphQL error: {messages}")
 
     data = result.get("data")
@@ -430,7 +433,9 @@ def fetch_sponsor_activities(token: str) -> list[dict[str, Any]]:
     )
 
 
-def _entity(node: dict[str, Any], key: str) -> tuple[str, str] | None:
+def _entity(node: Any, key: str) -> tuple[str, str] | None:
+    if not isinstance(node, dict):
+        return None
     entity = node.get(key)
     if not isinstance(entity, dict):
         return None
@@ -1044,7 +1049,7 @@ def main() -> int:
     except SponsorsError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         print(f"error: could not update sponsor files: {exc}", file=sys.stderr)
         return 1
 
